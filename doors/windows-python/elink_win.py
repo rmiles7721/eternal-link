@@ -203,6 +203,58 @@ class Recolour:
         return SGR.sub(self._sgr, data)
 
 
+class FrameDiff:
+    """Sends only the screen rows that changed since the last full frame.
+
+    The door repaints the whole 80x25 screen for every key typed: it clears
+    each row, then draws.  Over telnet (1 KB at a time) the caller sees the
+    screen blank and refill on every key.  A frame is a single write that
+    starts with the door's frame header; it is split into rows by its
+    absolute cursor moves, and a row is sent only if its drawing changed.
+    Anything else (clear screen, plain text) is passed on unchanged and the
+    next frame is sent whole.
+    """
+
+    HEAD = b'\x1b[0m\x1b[?7l'
+    POS = re.compile(rb'\x1b\[(\d+);(\d+)H')
+
+    def __init__(self):
+        self.prev = None
+
+    def __call__(self, data):
+        if not data.startswith(self.HEAD + b'\x1b[1;1H\x1b[2K'):
+            if data:
+                self.prev = None
+            return data
+        body = data[len(self.HEAD):]
+        marks = list(self.POS.finditer(body))
+        if not marks or marks[0].start() != 0:
+            self.prev = None
+            return data
+        rows, order, cursor = {}, [], b''
+        for i, m in enumerate(marks):
+            end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+            seg = body[m.start():end]
+            if i == len(marks) - 1 and end == m.end():
+                cursor = seg               # final cursor placement, no text
+                continue
+            y = int(m.group(1))
+            if y not in rows:
+                rows[y] = []
+                order.append(y)
+            rows[y].append(seg)
+        frame = {y: b''.join(s) for y, s in rows.items()}
+        prev, self.prev = self.prev, frame
+        if prev is None or set(prev) != set(frame):
+            return data
+        out = [self.HEAD]
+        for y in sorted(frame):
+            if frame[y] != prev[y]:
+                out.append(frame[y])
+        out.append(cursor)
+        return b''.join(out)
+
+
 # ----------------------------------------------------------------- output --
 class Output:
     """All writes go through one thread, in order, 1 KB at a time."""
@@ -210,6 +262,8 @@ class Output:
     def __init__(self, fd=1, recolour=None):
         self.fd = fd
         self.recolour = recolour
+        self.diff = FrameDiff()
+        self.lock = threading.Lock()
         self.q = deque()
         self.cv = threading.Condition()
         self.closed = False
@@ -219,8 +273,10 @@ class Output:
     def write(self, data):
         data = bytes(data)
         n = len(data)
-        if self.recolour:
-            data = self.recolour(data)
+        with self.lock:
+            data = self.diff(data)
+            if self.recolour:
+                data = self.recolour(data)
         with self.cv:
             if self.closed:
                 raise OSError('caller disconnected')
